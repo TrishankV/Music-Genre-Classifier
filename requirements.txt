@@ -5,3 +5,6 @@ tensorflow_hub
 soundfile
 tf-slim
 pydub
+streamlit
+torch
+torchvggish
