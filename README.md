@@ -28,7 +28,11 @@ To run the Streamlit app for music genre classification, follow these steps:
     pip install -r requirements.txt
     ```
 
-3. **Run the Streamlit App**
+3. **Install FFmpeg**
+
+   FFmpeg is required to convert uploaded MP3 files. Install it with your operating system package manager and ensure `ffmpeg` is available on `PATH`.
+
+4. **Run the Streamlit App**
     ```bash
     streamlit run app.py
     ```

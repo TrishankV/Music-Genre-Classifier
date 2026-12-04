@@ -1,75 +1,127 @@
-import streamlit as st
+from pathlib import Path
+import tempfile
+
 import numpy as np
-import tensorflow as tf
-from tensorflow.keras.models import load_model
-import sys
-import pydub
+import streamlit as st
+import torch
 from pydub import AudioSegment
+from tensorflow.keras.models import load_model
+from torchvggish import vggish, vggish_input
 
-sys.path.append("/workspaces/Music-Genre-Classifier/models/research/audioset/vggish")
-import vggish_input
-import vggish_params
-import vggish_slim
-import soundfile as sf
 
-# Add your GGish module 
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "nmodel86.h5"
+GENRE_LABELS = [
+    "Blues",
+    "Classical",
+    "Country",
+    "Disco",
+    "Hip-hop",
+    "Jazz",
+    "Metal",
+    "Pop",
+    "Reggae",
+    "Rock",
+]
 
-# Load the trained model
-model = load_model('/workspaces/Music-Genre-Classifier/nmodel86.h5')  # Replace with the actual path to your model
 
-# Define the genre labels
-genre_labels = ['Blues', 'Classical', 'Country', 'Disco', 'Hip-hop', 'Jazz', 'Metal', 'Pop', 'Reggae', 'Rock']
+@st.cache_resource
+def get_models():
+    if not MODEL_PATH.is_file():
+        raise FileNotFoundError(f"Classifier model not found: {MODEL_PATH}")
 
-# Function to extract VGGish embeddings
-def extract_embeddings(audio_file):
-    with tf.Graph().as_default(), tf.compat.v1.Session() as sess:
-        vggish_slim.define_vggish_slim(training=False)
-        vggish_slim.load_vggish_slim_checkpoint(sess, '/workspaces/Music-Genre-Classifier/models/research/audioset/vggish/vggish_model.ckpt')  # Replace with the actual path to the VGGish checkpoint
-        features_tensor = sess.graph.get_tensor_by_name(vggish_params.INPUT_TENSOR_NAME)
-        embedding_tensor = sess.graph.get_tensor_by_name(vggish_params.OUTPUT_TENSOR_NAME)
+    classifier = load_model(MODEL_PATH, compile=False)
+    embedder = vggish(postprocess=True)
+    embedder.eval()
+    return classifier, embedder
 
-        examples_batch = vggish_input.wavfile_to_examples(audio_file)
-        [embedding] = sess.run([embedding_tensor], feed_dict={features_tensor: examples_batch})
 
-    return np.mean(embedding, axis=0)
+def extract_embedding(audio_path: Path) -> np.ndarray:
+    examples = vggish_input.wavfile_to_examples(str(audio_path), return_tensor=True)
+    if examples is None or len(examples) == 0:
+        raise ValueError("No audio examples could be extracted from this file.")
 
-# Function to predict the genre
-def predict_genre(audio_file):
-    embedding = extract_embeddings(audio_file)
-    prediction = model.predict(np.expand_dims(embedding, axis=0))
-    predicted_class = np.argmax(prediction)
-    return genre_labels[predicted_class]
+    _, embedder = get_models()
+    with torch.no_grad():
+        embeddings = embedder(examples)
 
-# Streamlit app
+    return embeddings.mean(dim=0).cpu().numpy().astype(np.float32)
+
+
+def predict_genre(audio_path: Path) -> tuple[str, np.ndarray]:
+    embedding = extract_embedding(audio_path)
+    classifier, _ = get_models()
+    probabilities = classifier.predict(
+        np.expand_dims(embedding, axis=0),
+        verbose=0,
+    )[0]
+    predicted_index = int(np.argmax(probabilities))
+    return GENRE_LABELS[predicted_index], probabilities
+
+
+def save_uploaded_audio(uploaded_file) -> Path:
+    suffix = Path(uploaded_file.name).suffix.lower()
+    if suffix not in {".wav", ".mp3"}:
+        raise ValueError("Please upload a WAV or MP3 file.")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as source:
+        source.write(uploaded_file.getbuffer())
+        source_path = Path(source.name)
+
+    if suffix == ".wav":
+        return source_path
+
+    wav_path = source_path.with_suffix(".wav")
+    try:
+        audio = AudioSegment.from_file(source_path, format="mp3")[:30000]
+        audio.export(wav_path, format="wav")
+    finally:
+        source_path.unlink(missing_ok=True)
+    return wav_path
+
+
 def main():
-    st.title("🎵 Music Genre Classifier 🎵")
-    st.write("Upload an audio file (MP3 or WAV) to classify its genre. 🎧")
+    st.set_page_config(
+        page_title="Music genre classifier",
+        page_icon=":material/music_note:",
+    )
+    st.title("Music genre classifier")
+    st.write("Upload an MP3 or WAV file to predict its genre.")
 
-    uploaded_file = st.file_uploader("Choose an audio file 📂", type=["mp3", "wav"])
+    uploaded_file = st.file_uploader(
+        "Audio file",
+        type=["mp3", "wav"],
+    )
 
     if uploaded_file is not None:
-        # Convert MP3 to WAV if necessary
-        if uploaded_file.name.endswith(".mp3"):
-            st.write("Converting MP3 to WAV and extracting the first 30 seconds... ⏳")
-            audio = AudioSegment.from_mp3(uploaded_file)
-            # Extract first 30 seconds
-            audio = audio[:30000]  # 30 seconds in milliseconds
-            wav_file = "temp.wav"
-            audio.export(wav_file, format="wav")
-            audio_path = wav_file
-        else:
-            st.write("Saving WAV file... 📥")
-            audio_path = "temp.wav"  # Save the uploaded WAV file temporarily
-            with open(audio_path, "wb") as f:
-                f.write(uploaded_file.getbuffer())
+        st.audio(uploaded_file)
 
-        # Predict the genre
         try:
-            st.write("Classifying genre... 🔍")
-            predicted_genre = predict_genre(audio_path)
-            st.write(f"**Predicted Genre:** {predicted_genre} 🎉")
-        except Exception as e:
-            st.error(f"❌ Error during prediction: {e}")
+            audio_path = save_uploaded_audio(uploaded_file)
+            with st.spinner("Analyzing the audio..."):
+                predicted_genre, probabilities = predict_genre(audio_path)
+            st.success(f"Predicted genre: **{predicted_genre}**")
+
+            top_results = sorted(
+                zip(GENRE_LABELS, probabilities),
+                key=lambda result: result[1],
+                reverse=True,
+            )[:3]
+            st.caption("Top predictions")
+            st.dataframe(
+                {
+                    "Genre": [genre for genre, _ in top_results],
+                    "Confidence": [round(float(score), 4) for _, score in top_results],
+                },
+                hide_index=True,
+                width="stretch",
+            )
+        except Exception as error:
+            st.error(f"Could not classify this audio file: {error}")
+        finally:
+            if "audio_path" in locals() and audio_path.exists():
+                audio_path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     main()
